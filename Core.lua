@@ -27,7 +27,7 @@
 --   5. "default"
 local ADDON_NAME, LDR = ...
 
-LDR.version = "0.4.0"
+LDR.version = "0.4.1"
 
 local PREFIX = "LAGDR"
 local SOUND_DIR = "Interface\\AddOns\\LAGDeathRattles\\Sounds\\"
@@ -641,7 +641,7 @@ SlashCmdList.LAGDEATHRATTLES = function(msg)
     elseif cmd == "debug" then
         db.debug = not db.debug
         Print(("debug %s | messaging lockdown: %s | group channel: %s"):format(
-            OnOff(db.debug), tostring(InLockdown()), tostring(GroupChannel())))
+            OnOff(db.debug), tostring(InLockdown()), GroupChannel() or "none (not in a group)"))
         for _, unit in ipairs(groupUnits) do
             local name = UnitFullName(unit)
             local dead = UnitExists(unit) and UnitIsDeadOrGhost(unit)
