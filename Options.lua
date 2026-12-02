@@ -109,7 +109,7 @@ local removeButton = Button(panel, "Remove", 70, function()
 end)
 removeButton:SetPoint("LEFT", addButton, "RIGHT", 4, 0)
 Tooltip(removeButton, "Remove", "Removes a sound you added in-game (type its name in the box). "
-    .. "Characters using it go back to Automatic. Sounds shipped in Sounds.lua can't be removed here.")
+    .. "Characters using it go back to Default. Sounds shipped in Sounds.lua can't be removed here.")
 
 status:SetPoint("TOPLEFT", 16, y - 28)
 y = y - 50
@@ -180,10 +180,25 @@ empty:SetText("No characters registered yet. They appear here once they log in o
 local ROW_HEIGHT = 28
 local rows = {}
 
+-- "Default (sarang)" for a sound from Sounds.lua, plain "Default" for the fallback sound.
+local function DefaultLabel(name)
+    local s = LDR.DefaultSound(name)
+    return s == "default" and "Default" or ("Default (" .. s .. ")")
+end
+
 local function SoundLabel(name)
-    local assigned = LDR.GetAssignedSound(name)
-    if assigned then return assigned end
-    return "Automatic (" .. LDR.AutoSound(name) .. ")"
+    return LDR.GetAssignedSound(name) or DefaultLabel(name)
+end
+
+-- Sounds offered besides Default. "default" (the fallback) is only listed when Default
+-- plays something else, so it never shows twice.
+local function PickableSounds(name)
+    local list = {}
+    local skipDefault = LDR.DefaultSound(name) == "default"
+    for _, s in ipairs(LDR.GetSoundList()) do
+        if not (skipDefault and s == "default") then list[#list + 1] = s end
+    end
+    return list
 end
 
 -- Sound picker: the game's menu system when available, else click to cycle.
@@ -195,10 +210,10 @@ local function OpenSoundMenu(button, name)
     if MenuUtil and MenuUtil.CreateContextMenu then
         MenuUtil.CreateContextMenu(button, function(_, root)
             root:CreateTitle(name)
-            root:CreateRadio("Automatic (" .. LDR.AutoSound(name) .. ")",
+            root:CreateRadio(DefaultLabel(name),
                 function() return LDR.GetAssignedSound(name) == nil end,
                 function() choose(nil) end)
-            for _, sound in ipairs(LDR.GetSoundList()) do
+            for _, sound in ipairs(PickableSounds(name)) do
                 root:CreateRadio(sound,
                     function() return LDR.GetAssignedSound(name) == sound end,
                     function() choose(sound) end)
@@ -206,7 +221,7 @@ local function OpenSoundMenu(button, name)
         end)
     else
         local options = { false }
-        for _, s in ipairs(LDR.GetSoundList()) do options[#options + 1] = s end
+        for _, s in ipairs(PickableSounds(name)) do options[#options + 1] = s end
         local current = LDR.GetAssignedSound(name) or false
         for i, s in ipairs(options) do
             if s == current then
@@ -234,7 +249,7 @@ local function GetRow(i)
         RefreshList()
     end)
 
-    row.test = Button(row, "Test", 54, function() LDR.PlayRattle(row.charName, false) end)
+    row.test = Button(row, "Test", 54, function() LDR.PlayRattle(row.charName, false, true) end)
     row.test:SetPoint("RIGHT", row, "RIGHT", 0, 0)
 
     row.sound = Button(row, "", 180, function(self) OpenSoundMenu(self, row.charName) end)
@@ -243,7 +258,19 @@ local function GetRow(i)
     row.sound.arrow:SetTexture("Interface\\ChatFrame\\ChatFrameExpandArrow")
     row.sound.arrow:SetSize(12, 12)
     row.sound.arrow:SetPoint("RIGHT", -6, 0)
-    Tooltip(row.sound, "Death rattle", "Choose which sound plays when this character dies.")
+    row.sound:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Death rattle", 1, 1, 1)
+        GameTooltip:AddLine("Choose which sound plays when this character dies.", nil, nil, nil, true)
+        local alts = LDR.GetAlts(row.charName)
+        if alts and #alts > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Applies to every character on this player's account: "
+                .. table.concat(alts, ", ") .. ".", 1, 0.82, 0, true)
+        end
+        GameTooltip:Show()
+    end)
+    row.sound:SetScript("OnLeave", GameTooltip_Hide)
 
     rows[i] = row
     return row
@@ -271,8 +298,9 @@ end
 -- Refresh / registration
 ---------------------------------------------------------------------------
 
+-- Only while the panel is open; opening it (OnShow) always refreshes.
 function LDR.RefreshOptions()
-    if not LDR.db then return end
+    if not LDR.db or not panel:IsVisible() then return end
     for _, w in ipairs(widgets) do w:Refresh() end
     version:SetText("v" .. LDR.version)
     RefreshList()
@@ -295,7 +323,3 @@ function LDR.OpenOptions()
         InterfaceOptionsFrame_OpenToCategory(panel)
     end
 end
-
-local ev = CreateFrame("Frame")
-ev:RegisterEvent("PLAYER_LOGIN")
-ev:SetScript("OnEvent", LDR.RefreshOptions)

@@ -4,13 +4,17 @@ Every sound is a file named  deathrattle_<name>.mp3  (lowercase), e.g.
   deathrattle_default.mp3     the fallback sound
   deathrattle_sarang.mp3      "sarang"
 
-To add your own sound:
+Shipping a sound for a player (addon maintainer):
   1. put deathrattle_<name>.mp3 in this folder
-  2. restart the game (a /reload does not pick up new sound files)
-  3. in Options > AddOns > LAGDeathRattles, type <name> in "Add sound"
-     (or /ldr addsound <name>)
-  4. pick it in a character's sound dropdown
+  2. in ..\Sounds.lua add a line:   <name> = { "Full Character Name" },
+     One name per player is enough - their alts get the same sound automatically.
+  3. sync the addon; everyone restarts the game (a /reload does not pick up new files)
 
-Sounds listed in ..\Sounds.lua ship with the addon for everyone.
-"Automatic" uses the sound whose name the character's name starts with
-(e.g. "sarang" for Sarangbow), otherwise "default".
+Testing your own sound before submitting it:
+  1. put deathrattle_<name>.mp3 in this folder and restart the game
+  2. in Options > AddOns > LAGDeathRattles, type <name> in "Add sound"
+     (or /ldr addsound <name>)
+  3. pick it in a character's sound dropdown and press Test
+
+"Default (<sound>)" in the dropdown is the sound from Sounds.lua for that character
+(or for another character on the same account); "Default" means the fallback sound.

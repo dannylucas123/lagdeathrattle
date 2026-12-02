@@ -13,10 +13,21 @@
 -- Every character seen running the addon (group or guild "hello") is registered in
 -- LAGDeathRattlesDB.knownUsers, as is every character of your own you log in with;
 -- the options panel lets you choose whose deaths you hear.
--- Each character can have their own sound (see Sounds.lua), otherwise the default plays.
+--
+-- Accounts (0.4.0+): every client has a random 10-character account ID, shared by all
+-- characters on that WoW account, and sends it in its hello ("H:<version>:<id>").
+-- Characters with the same ID are alts of one player and share a sound.
+-- Older clients send "H:<version>" (or just "H"); those characters stand on their own.
+--
+-- Which sound plays for a character:
+--   1. your pick for its account (options panel)
+--   2. your pick for the character (only for characters not linked to an account)
+--   3. Sounds.lua, for this character
+--   4. Sounds.lua, for another character on the same account
+--   5. "default"
 local ADDON_NAME, LDR = ...
 
-LDR.version = "0.3.3"
+LDR.version = "0.4.0"
 
 local PREFIX = "LAGDR"
 local SOUND_DIR = "Interface\\AddOns\\LAGDeathRattles\\Sounds\\"
@@ -37,7 +48,9 @@ local defaults = {
     chatMessage = true,      -- print "<name> has died" in chat
 }
 
-local addonUsers = {}        -- [name] = { heard = bool, seen = time() } (saved)
+local addonUsers = {}        -- [name] = { heard, seen, sound?, account? } (saved)
+local accounts = {}          -- [accountId] = { sound? } (saved)
+local helloMsg               -- "H:<version>:<account id>", built at ADDON_LOADED
 local deadByName = {}        -- [name] = true/false, last seen state of group members
 local lastRattle = {}        -- [name] = GetTime() of last rattle, for dedupe
 
@@ -56,6 +69,16 @@ local function IsSecret(v) return issecretvalue and issecretvalue(v) end
 local function NormalizeName(name)
     if not name or IsSecret(name) then return nil end
     return Ambiguate and Ambiguate(name, "none") or name
+end
+
+-- Account IDs are 10 letters/digits.
+local function IsAccountId(s)
+    return type(s) == "string" and #s == 10 and s:match("^%w+$") ~= nil
+end
+
+-- Case- and realm-insensitive key: "Grenford Crowley-Realm" -> "grenford crowley"
+local function NameKey(name)
+    return strlower(strtrim((strsplit("-", name))))
 end
 
 local function UnitFullName(unit)
@@ -87,17 +110,33 @@ end
 ---------------------------------------------------------------------------
 
 -- Adds a character to the list (heard by default). Returns true if it was new.
+-- account comes from its hello (nil for older clients and for death/test messages).
 -- Your own characters are added at login (allowSelf), so you can pick their sound too.
-local function RegisterUser(name, allowSelf)
+local function RegisterUser(name, account, allowSelf)
     if not name or (name == myName and not allowSelf) then return false end
     local u = addonUsers[name]
+    local isNew, changed = false, false
     if type(u) ~= "table" then
-        addonUsers[name] = { heard = true, seen = time() }
-        if LDR.RefreshOptions then LDR.RefreshOptions() end
-        return true
+        u = { heard = true }
+        addonUsers[name] = u
+        isNew, changed = true, true
     end
     u.seen = time()
-    return false
+    u.version = nil              -- stored by 0.4.0, never used
+    if account and u.account ~= account then
+        -- Newly linked (or the player's account ID changed): carry the pick over to the
+        -- account, unless the account already has one.
+        local carried = u.sound or (u.account and accounts[u.account] and accounts[u.account].sound)
+        if carried then
+            accounts[account] = accounts[account] or {}
+            accounts[account].sound = accounts[account].sound or carried
+        end
+        u.sound = nil
+        u.account = account
+        changed = true
+    end
+    if changed and LDR.RefreshOptions then LDR.RefreshOptions() end
+    return isNew
 end
 
 local function IsHeard(name)
@@ -113,7 +152,16 @@ function LDR.GetUsers()
     return list
 end
 
-function LDR.IsHeard(name) return IsHeard(name) end
+LDR.IsHeard = IsHeard
+
+-- Registered name matching what was typed, ignoring case and realm ("sarang ashmoore"
+-- -> "Sarang Ashmoore"), or nil.
+function LDR.FindUser(typed)
+    local key = NameKey(typed)
+    for name in pairs(addonUsers) do
+        if NameKey(name) == key then return name end
+    end
+end
 
 function LDR.SetHeard(name, heard)
     if type(addonUsers[name]) == "table" then addonUsers[name].heard = heard end
@@ -132,15 +180,14 @@ end
 
 -- A "sound" is a name; its file is Sounds\deathrattle_<name>.mp3.
 -- Available sounds = LDR.SOUNDS (Sounds.lua, shipped) + LDR.db.extraSounds (added in-game).
--- Each character uses its assigned sound (knownUsers[name].sound), or "Automatic":
--- the longest sound name the character's name starts with, else "default".
 
 local soundList = {}         -- "default" first, then alphabetical
 local soundSet = {}          -- [sound] = true
-local autoPrefixes = {}      -- sound names usable for Automatic, longest first
+local soundByKey = {}        -- [lowercase name without realm] = sound, from Sounds.lua
+local listWarnings = {}      -- names listed under two sounds, printed at login
 
 local function BuildSoundList()
-    wipe(soundList); wipe(soundSet); wipe(autoPrefixes)
+    wipe(soundList); wipe(soundSet); wipe(soundByKey); wipe(listWarnings)
     local function add(s)
         s = strlower(s)
         if not soundSet[s] then
@@ -149,44 +196,86 @@ local function BuildSoundList()
         end
     end
     add("default")
-    for _, s in ipairs(LDR.SOUNDS or {}) do add(s) end
+    -- alphabetical, so a name listed twice always resolves the same way
+    local shipped = {}
+    for sound in pairs(LDR.SOUNDS) do shipped[#shipped + 1] = sound end
+    table.sort(shipped)
+    for _, sound in ipairs(shipped) do
+        add(sound)
+        for _, charName in ipairs(LDR.SOUNDS[sound]) do
+            local key = NameKey(charName)
+            local other = soundByKey[key]
+            if other then
+                listWarnings[#listWarnings + 1] = ("Sounds.lua lists %s under both '%s' and '%s'.")
+                    :format(charName, other, strlower(sound))
+            else
+                soundByKey[key] = strlower(sound)
+            end
+        end
+    end
     for _, s in ipairs(LDR.db and LDR.db.extraSounds or {}) do add(s) end
     table.sort(soundList, function(a, b)
         if a == "default" then return true elseif b == "default" then return false end
         return a < b
     end)
-    for _, s in ipairs(soundList) do
-        if s ~= "default" then autoPrefixes[#autoPrefixes + 1] = s end
-    end
-    table.sort(autoPrefixes, function(a, b) return #a > #b end)
 end
 
 function LDR.GetSoundList() return soundList end
 
--- Sound "Automatic" picks for a character ("Sarangbow-Realm" -> "sarang").
-function LDR.AutoSound(name)
+-- Other registered characters on the same account as name (sorted), or nil.
+function LDR.GetAlts(name)
+    local u = addonUsers[name]
+    local account = type(u) == "table" and u.account
+    if not account then return nil end
+    local alts = {}
+    for other, o in pairs(addonUsers) do
+        if other ~= name and type(o) == "table" and o.account == account then
+            alts[#alts + 1] = other
+        end
+    end
+    table.sort(alts)
+    return alts
+end
+
+-- Sound from Sounds.lua: for this character, else for another character on its account.
+function LDR.DefaultSound(name)
     if not name then return "default" end
-    local lname = strlower((strsplit("-", name)))
-    for _, prefix in ipairs(autoPrefixes) do
-        if lname:sub(1, #prefix) == prefix then return prefix end
+    local s = soundByKey[NameKey(name)]
+    if s then return s end
+    for _, alt in ipairs(LDR.GetAlts(name) or {}) do
+        s = soundByKey[NameKey(alt)]
+        if s then return s end
     end
     return "default"
 end
 
--- Assigned sound for a character, or nil for Automatic.
+-- Sound picked in the options panel (account pick first), or nil for Default.
 function LDR.GetAssignedSound(name)
     local u = addonUsers[name]
-    local s = type(u) == "table" and u.sound
+    if type(u) ~= "table" then return nil end
+    local a = u.account and accounts[u.account]
+    local s = a and a.sound
+    if s and soundSet[s] then return s end
+    s = u.sound
     return (s and soundSet[s]) and s or nil
 end
 
+-- Linked characters: the pick applies to the whole account.
 function LDR.SetAssignedSound(name, sound)
-    if type(addonUsers[name]) == "table" then addonUsers[name].sound = sound end
+    local u = addonUsers[name]
+    if type(u) ~= "table" then return end
+    if u.account then
+        accounts[u.account] = accounts[u.account] or {}
+        accounts[u.account].sound = sound
+        u.sound = nil
+    else
+        u.sound = sound
+    end
 end
 
 -- The sound that will actually play for a character.
 function LDR.ResolveSound(name)
-    return LDR.GetAssignedSound(name) or LDR.AutoSound(name)
+    return LDR.GetAssignedSound(name) or LDR.DefaultSound(name)
 end
 
 local function SoundFile(sound)
@@ -208,17 +297,22 @@ function LDR.AddSound(sound)
     return true, ("Added '%s' (Sounds\\deathrattle_%s.mp3)."):format(sound, sound)
 end
 
--- Removes a sound added in-game (shipped sounds stay). Characters using it go back to Automatic.
+-- Removes a sound added in-game (shipped sounds stay). Characters using it go back to Default.
 function LDR.RemoveSound(sound)
     sound = strlower(strtrim(sound or ""))
     local extra = LDR.db.extraSounds or {}
     for i, s in ipairs(extra) do
         if s == sound then
             table.remove(extra, i)
-            for _, u in pairs(addonUsers) do
-                if type(u) == "table" and u.sound == sound then u.sound = nil end
-            end
             BuildSoundList()
+            if not soundSet[sound] then   -- still shipped in Sounds.lua: keep the picks
+                for _, u in pairs(addonUsers) do
+                    if type(u) == "table" and u.sound == sound then u.sound = nil end
+                end
+                for _, a in pairs(accounts) do
+                    if a.sound == sound then a.sound = nil end
+                end
+            end
             if LDR.RefreshOptions then LDR.RefreshOptions() end
             return true, ("Removed '%s'."):format(sound)
         end
@@ -226,12 +320,6 @@ function LDR.RemoveSound(sound)
     return false, ("'%s' isn't a sound you added in-game."):format(sound)
 end
 
-function LDR.IsExtraSound(sound)
-    for _, s in ipairs(LDR.db.extraSounds or {}) do
-        if s == sound then return true end
-    end
-    return false
-end
 
 ---------------------------------------------------------------------------
 -- Sound (never overlapping)
@@ -250,7 +338,13 @@ local function SoundBusy()
 end
 
 -- Plays a sound by name ("default", "sarang", ...). verbose = print what the game reports.
-function LDR.PlaySoundName(sound, verbose)
+-- interrupt = stop a rattle that is still playing and play this one (Test buttons);
+-- without it a new rattle is skipped while one is playing (real deaths never overlap).
+function LDR.PlaySoundName(sound, verbose, interrupt)
+    if interrupt and soundHandle then
+        StopSound(soundHandle)
+        soundHandle = nil
+    end
     if SoundBusy() then
         if verbose then Print("A rattle is still playing - skipped.") end
         return
@@ -276,8 +370,8 @@ function LDR.PlaySoundName(sound, verbose)
 end
 
 -- Plays the rattle chosen for a character (nil = default sound).
-function LDR.PlayRattle(name, verbose)
-    LDR.PlaySoundName(name and LDR.ResolveSound(name) or "default", verbose)
+function LDR.PlayRattle(name, verbose, interrupt)
+    LDR.PlaySoundName(name and LDR.ResolveSound(name) or "default", verbose, interrupt)
 end
 
 -- /ldr sound: report sound settings that can silence the rattle
@@ -315,7 +409,7 @@ local lastHello = 0
 local function SendHello()
     helloPending = false
     lastHello = GetTime()
-    Send(MSG_HELLO .. ":" .. LDR.version, GroupChannel())
+    Send(helloMsg, GroupChannel())
 end
 
 -- Debounced: roster changes and incoming hellos come in bursts.
@@ -332,7 +426,7 @@ local repliedTo = {}         -- [name] = true, whispered hellos sent this sessio
 
 local function SendGuildHello()
     if guildHelloSent or not IsInGuild() then return end
-    if Send(MSG_HELLO .. ":" .. LDR.version, "GUILD") then guildHelloSent = true end
+    if Send(helloMsg, "GUILD") then guildHelloSent = true end
 end
 
 local function ReplyHello(name)
@@ -341,7 +435,7 @@ local function ReplyHello(name)
     -- small random delay so a whole guild doesn't answer in the same frame
     C_Timer.After(1 + math.random() * 4, function()
         if not InLockdown() then
-            C_ChatInfo.SendAddonMessage(PREFIX, MSG_HELLO .. ":" .. LDR.version, "WHISPER", name)
+            C_ChatInfo.SendAddonMessage(PREFIX, helloMsg, "WHISPER", name)
         end
     end)
 end
@@ -398,10 +492,12 @@ local function OnAddonMessage(prefix, text, channel, sender)
     if prefix ~= PREFIX then return end
     local name = NormalizeName(sender)
     if not name or name == myName then return end
-    local cmd = strsplit(":", text)
+    local cmd, _, account = strsplit(":", text)
 
     if cmd == MSG_HELLO then
-        local isNew = RegisterUser(name)
+        -- "H", "H:<version>" (0.3.x) or "H:<version>:<account id>" (0.4.0+)
+        if not IsAccountId(account) then account = nil end
+        local isNew = RegisterUser(name, account)
         if channel == "GUILD" then
             ReplyHello(name)          -- so the newcomer registers us too
         elseif channel ~= "WHISPER" and isNew and GetTime() - lastHello > 10 then
@@ -444,15 +540,29 @@ ev:SetScript("OnEvent", function(self, event, ...)
         for name, u in pairs(addonUsers) do   -- v0.1 stored plain `true`
             if type(u) ~= "table" then addonUsers[name] = { heard = true, seen = time() } end
         end
+        LAGDeathRattlesDB.accounts = LAGDeathRattlesDB.accounts or {}
+        accounts = LAGDeathRattlesDB.accounts
+        -- Random ID shared by every character on this WoW account (saved account-wide).
+        if not IsAccountId(LAGDeathRattlesDB.accountId) then
+            local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+            local id = {}
+            for i = 1, 10 do
+                local n = math.random(#chars)
+                id[i] = chars:sub(n, n)
+            end
+            LAGDeathRattlesDB.accountId = table.concat(id)
+        end
+        helloMsg = MSG_HELLO .. ":" .. LDR.version .. ":" .. LAGDeathRattlesDB.accountId
         LAGDeathRattlesDB.extraSounds = LAGDeathRattlesDB.extraSounds or {}
         BuildSoundList()
         C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
     elseif event == "PLAYER_LOGIN" then
         myName = UnitFullName("player")
-        RegisterUser(myName, true)
+        RegisterUser(myName, LDR.db.accountId, true)
         RebuildGroupUnits()
         C_Timer.NewTicker(POLL_INTERVAL, PollGroup)
         Print("v" .. LDR.version .. " loaded. Type /ldr for options.")
+        for _, w in ipairs(listWarnings) do Print("|cffff6060" .. w .. "|r") end
     elseif event == "PLAYER_ENTERING_WORLD" then
         RebuildGroupUnits()
         ScheduleHello(5)
@@ -486,10 +596,12 @@ SlashCmdList.LAGDEATHRATTLES = function(msg)
     local cmd = strlower(strtrim(msg or ""))
     local db = LDR.db
     if cmd == "test" or cmd:match("^test ") then
-        -- /ldr test [charactername]: play that character's rattle (default if none)
-        local who = cmd:match("^test%s+(.+)$")
+        -- /ldr test [full name]: play that character's rattle (default if none).
+        -- Taken from msg, not cmd, and matched ignoring case: cmd is lowercased.
+        local who = strtrim(msg):match("^%S+%s+(.+)$")
+        who = who and (LDR.FindUser(who) or who)
         Print(("Playing %s rattle:"):format(who and (who .. "'s") or "the default"))
-        LDR.PlayRattle(who, true)
+        LDR.PlayRattle(who, true, true)
     elseif cmd:match("^addsound%s") then
         local ok, text = LDR.AddSound(cmd:match("^addsound%s+(.+)$"))
         Print(text)
@@ -525,7 +637,7 @@ SlashCmdList.LAGDEATHRATTLES = function(msg)
                 IsHeard(name) and "" or " (muted)")
         end
         Print(#list > 0 and ("Known addon users: " .. table.concat(list, ", "))
-            or "No other addon users seen yet.")
+            or "No addon users seen yet.")
     elseif cmd == "debug" then
         db.debug = not db.debug
         Print(("debug %s | messaging lockdown: %s | group channel: %s"):format(
@@ -538,7 +650,7 @@ SlashCmdList.LAGDEATHRATTLES = function(msg)
         end
     else
         Print("commands:")
-        print("  /ldr test [name]  - play the default rattle, or that character's")
+        print("  /ldr test [full name]  - play the default rattle, or that character's")
         print("  /ldr sound  - check sound settings + play a built-in sound")
         print("  /ldr sounds  - list available death rattles")
         print("  /ldr addsound <name> | removesound <name>  - for Sounds\\deathrattle_<name>.mp3")
