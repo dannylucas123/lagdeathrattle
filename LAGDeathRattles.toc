@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: LAGDeathRattles
+## Notes: Plays a death rattle when a guildmate with LAGDeathRattles dies.
+## Author: Danny
+## Version: 0.3.3
+## SavedVariables: LAGDeathRattlesDB
+
+Sounds.lua
+Core.lua
+Options.lua
