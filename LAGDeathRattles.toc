@@ -2,7 +2,7 @@
 ## Title: LAGDeathRattles
 ## Notes: Plays a death rattle when a guildmate with LAGDeathRattles dies.
 ## Author: Danny
-## Version: 0.4.1
+## Version: 0.4.2
 ## SavedVariables: LAGDeathRattlesDB
 
 Sounds.lua

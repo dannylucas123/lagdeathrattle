@@ -27,7 +27,7 @@
 --   5. "default"
 local ADDON_NAME, LDR = ...
 
-LDR.version = "0.4.1"
+LDR.version = "0.4.2"
 
 local PREFIX = "LAGDR"
 local SOUND_DIR = "Interface\\AddOns\\LAGDeathRattles\\Sounds\\"
@@ -53,6 +53,7 @@ local accounts = {}          -- [accountId] = { sound? } (saved)
 local helloMsg               -- "H:<version>:<account id>", built at ADDON_LOADED
 local deadByName = {}        -- [name] = true/false, last seen state of group members
 local lastRattle = {}        -- [name] = GetTime() of last rattle, for dedupe
+local announced = {}         -- [name] = true once their death played, until seen alive
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -386,13 +387,21 @@ function LDR.SoundReport()
     Print("Built-in test sound (raid warning) willPlay=" .. tostring(willPlay) .. " - did you hear it?")
 end
 
--- Plays the rattle for a death, unless muted for this player or already played recently.
+-- Plays the rattle for a death, unless muted for this player or already played.
+-- The same death can arrive twice (group watcher + their guild message), sometimes far
+-- apart, so a death is skipped when:
+--  * it already played for a group member the watcher still sees dead (they haven't been
+--    alive since, so it's the same death - however late the second report arrives), or
+--  * it already played for this name in the last DEDUPE_WINDOW seconds (covers players
+--    outside the group, whom the watcher can't see).
 local function OnDeath(name, source)
     if not LDR.db.enabled or not name then return end
     if source ~= "self" and not IsHeard(name) then return end
+    if announced[name] and deadByName[name] == true then return end
     local now = GetTime()
     if lastRattle[name] and now - lastRattle[name] < DEDUPE_WINDOW then return end
     lastRattle[name] = now
+    announced[name] = true
     if LDR.db.chatMessage then
         Print(("|cffff4040%s has died.|r"):format(name) .. (LDR.db.debug and (" (" .. source .. ")") or ""))
     end
@@ -453,6 +462,16 @@ local function RebuildGroupUnits()
     elseif IsInGroup() then
         for i = 1, GetNumSubgroupMembers() do groupUnits[#groupUnits + 1] = "party" .. i end
     end
+    -- Forget the state of players who left the group: the watcher can't see them any more,
+    -- so a stale "still dead" must not block a later (guild) report of a new death.
+    local inGroup = {}
+    for _, unit in ipairs(groupUnits) do
+        local name = UnitFullName(unit)
+        if name then inGroup[name] = true end
+    end
+    for name in pairs(deadByName) do
+        if not inGroup[name] then deadByName[name] = nil end
+    end
 end
 
 -- Returns true/false, or nil when the state can't be read (secret / unknown unit).
@@ -475,6 +494,7 @@ local function PollGroup()
             if dead ~= nil then
                 local was = deadByName[name]
                 deadByName[name] = dead
+                if not dead then announced[name] = nil end   -- alive: next death is new
                 -- was == nil: first time we see this player, don't treat as a fresh death
                 if dead and was == false and type(addonUsers[name]) == "table" then
                     OnDeath(name, "group")
