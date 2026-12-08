@@ -23,4 +23,5 @@ LDR.SOUNDS = {
     grenford = { "Grenford Crowley" },
     hyroks   = { "Hyroks Bramblehide" },
     sarang   = { "Sarang Ashmoore" },
+    illasei = { "Illasei Duskstalker" }
 }
