@@ -18,6 +18,16 @@ $versionLine = Select-String -Path $toc -Pattern '^##\s*Version:\s*(.+)$' | Sele
 if (-not $versionLine) { throw "No '## Version:' line found in $toc" }
 $version = $versionLine.Matches[0].Groups[1].Value.Trim()
 
+# The version is also set in Core.lua; refuse to zip if the two disagree.
+$core = Join-Path $addonDir 'Core.lua'
+$coreLine = Select-String -Path $core -Pattern '^LDR\.version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if ($coreLine) {
+    $coreVersion = $coreLine.Matches[0].Groups[1].Value
+    if ($coreVersion -ne $version) {
+        throw "Version mismatch: $addonName.toc says $version, Core.lua says $coreVersion. Update both, then run again."
+    }
+}
+
 $zipPath = Join-Path (Split-Path $addonDir -Parent) "${addonName}_v$version.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 

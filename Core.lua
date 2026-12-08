@@ -27,7 +27,7 @@
 --   5. "default"
 local ADDON_NAME, LDR = ...
 
-LDR.version = "0.4.3"
+LDR.version = "0.4.4"
 
 local PREFIX = "LAGDR"
 local SOUND_DIR = "Interface\\AddOns\\LAGDeathRattles\\Sounds\\"
